@@ -168,7 +168,7 @@ def read_pairs_file(path, img1_suffix='_img1.png'):
             parts = line.split()
             if len(parts) != 3:
                 raise ValueError(f"{path}:{lineno}: expected 'img1 img2 flow', got {line!r}")
-            img1, img2, flo = (p if os.path.isabs(p) else os.path.join(base, p) for p in parts)
+            img1, img2, flo = (p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p)) for p in parts)
             pairs.append(dict(img1=img1, img2=img2, flow=flo, stem=_stem_of(img1, img1_suffix)))
     return _unique_stems(pairs)
 
