@@ -93,7 +93,19 @@ class VideoPairDataset(Dataset):
         self._cine = None
 
         if self.is_cine:
-            frames = len(self._open_cine())
+            cine = self._open_cine()
+            frames = len(cine)
+            # Infer bit depth once from frame 0 so scaling never jumps mid-pair.
+            if self.bit_depth is None and frames > 0:
+                first = np.asarray(cine[0])
+                if first.dtype != np.uint8:
+                    observed_max = int(first.max()) if first.size else 0
+                    for candidate in (8, 10, 12, 14, 16):
+                        if observed_max < (1 << candidate):
+                            self.bit_depth = candidate
+                            break
+                    else:
+                        self.bit_depth = 16
         else:
             reader = _SequentialVideoReader(video_path)
             frames = reader.frame_count()

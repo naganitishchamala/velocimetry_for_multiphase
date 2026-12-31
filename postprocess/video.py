@@ -162,7 +162,8 @@ def compute_cavity_metrics(video_path, x_min=100):
         max_indx = (max_indx[0], max_indx[1] + limit)
         
         mag = avg[max_indx]
-        cavity_mask = avg > mag
+        # Under oblique 45 deg (and backlit) illumination, vapor is dark.
+        cavity_mask = avg < mag
         
         return avg, var, cavity_mask, max_indx
     else:

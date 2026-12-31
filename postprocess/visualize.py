@@ -71,8 +71,6 @@ def create_quiver_video(video_path, h5_filepath, output_path, scale=2.0, skip=16
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_path, fourcc, fps, (out_width, out_height))
         
-        ret, _ = cap.read() 
-        
         for k in tqdm(range(frames), desc="Rendering Quiver Video"):
             ret, frame = cap.read()
             if not ret: break
@@ -91,7 +89,7 @@ def create_quiver_image(video_path, h5_filepath, output_path, frame_idx=0, scale
     Overlays a sparse velocity vector field onto a single aligned video frame, saved as an image.
     """
     cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx + 1)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
     ret, frame = cap.read()
     if not ret: return
         
@@ -167,13 +165,17 @@ def create_contour_video(video_path, h5_filepath, dataset_name, output_path, alp
 
         # Percentile range from a subsample: the full dataset can be many GB.
         sample_idx = np.unique(np.linspace(0, frames - 1, min(frames, 50)).astype(int))
-        sample = np.concatenate([np.asarray(data[i]).ravel() for i in sample_idx])
+        sample_chunks = []
+        for i in sample_idx:
+            arr = np.asarray(data[i])
+            if arr.ndim == 3 and arr.shape[-1] == 2:
+                arr = np.linalg.norm(arr, axis=2)
+            sample_chunks.append(arr.ravel())
+        sample = np.concatenate(sample_chunks)
         sample = sample[np.isfinite(sample)]
         vmin, vmax = np.percentile(sample, [5, 95]) if sample.size else (0.0, 1.0)
         if vmax <= vmin:
             vmax = vmin + 1e-6
-        
-        ret, _ = cap.read()
         
         for k in tqdm(range(frames), desc=f"Rendering {dataset_name} Contour Video"):
             ret, frame = cap.read()
@@ -229,7 +231,6 @@ def create_profile_video(video_path, h5_filepath, output_path, num_profiles=10, 
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
     out = None
     profile_scale_px = 2.0
-    ret, _ = cap.read()
 
     print(f"Generating profile intersection animation at {fps} fps...")
     handle = h5py.File(h5_filepath, 'r')

@@ -89,3 +89,18 @@ def test_decorrelated_input_is_mostly_invalid():
     b = rng.random((128, 192)).astype(np.float32) * 255
     result = _run(a, b, 0.0)
     assert result.valid.mean() < 0.35
+
+
+def test_boundary_hit_stays_at_max_shift_not_shrunk(texture):
+    """Peaks on the search boundary must stay at ±max_shift rather than fitting a non-convex triplet."""
+    shifted = np.roll(texture, 4, axis=1)
+    # True flow is +4, predicted is -0.4 -> residual = flow - true = -4.4 px (hits -4 edge).
+    result = _run(texture, shifted, -0.4)
+    interior = np.zeros_like(result.valid)
+    interior[:, 16:-16, 16:-16] = True
+    assert result.valid[interior].mean() < 0.15
+    # On boundary hits, residual must equal exact -4.0, never shrunk to -2.0.
+    bad = interior & (~result.valid)
+    hit_neg = bad & (result.residual[..., 0] <= -3.99)
+    assert hit_neg.sum() > 0.5 * bad.sum()
+    np.testing.assert_allclose(result.residual[..., 0][hit_neg], -4.0, atol=1e-5)

@@ -82,7 +82,7 @@ def _ncc_against_reference(img1, mean1, var1, img2, window_size):
 
     std1 = torch.sqrt(torch.clamp(var1, min=1e-8))
     std2 = torch.sqrt(torch.clamp(var2, min=1e-8))
-    return cov / (std1 * std2)
+    return (cov / (std1 * std2)).float()
 
 
 def warp_img(img, flow):
@@ -168,14 +168,18 @@ def compute_uncertainty_batch(image1, image2, flow, window_size=8, max_shift=Non
     device = image1.device
 
     # Frame-1 local statistics are identical for every candidate shift.
-    mean1 = smooth_field(image1, window_size)
-    var1 = smooth_field(image1 * image1, window_size) - mean1 * mean1
+    # Accumulate NCC moments in float64 to avoid catastrophic cancellation
+    # (E[x^2] - E[x]^2) on flat bright regions.
+    image1_64 = image1.double()
+    img2_w_64 = img2_w.double()
+    mean1 = smooth_field(image1_64, window_size)
+    var1 = smooth_field(image1_64 * image1_64, window_size) - mean1 * mean1
 
     ncc_map = torch.zeros((B, n_shifts, n_shifts, H, W), device=device)
     for i, dx in enumerate(shifts):
         for j, dy in enumerate(shifts):
-            shifted = shift_img(img2_w, dx, dy)
-            ncc = _ncc_against_reference(image1, mean1, var1, shifted, window_size)
+            shifted = shift_img(img2_w_64, dx, dy)
+            ncc = _ncc_against_reference(image1_64, mean1, var1, shifted, window_size)
             ncc_map[:, i, j] = torch.clamp(ncc, -1.0, 1.0)[:, 0]
 
     ncc_flat = ncc_map.view(B, n_shifts * n_shifts, H, W)
@@ -188,16 +192,16 @@ def compute_uncertainty_batch(image1, image2, flow, window_size=8, max_shift=Non
     # The peak sitting on the edge of the search window means the true peak is
     # outside it: the residual is larger than we can measure, not equal to the
     # clamped value.
-    at_boundary = (
-        (peak_x == 0) | (peak_x == n_shifts - 1) |
-        (peak_y == 0) | (peak_y == n_shifts - 1)
-    ).squeeze(1)
+    at_edge_x = ((peak_x == 0) | (peak_x == n_shifts - 1)).squeeze(1)
+    at_edge_y = ((peak_y == 0) | (peak_y == n_shifts - 1)).squeeze(1)
+    at_boundary = at_edge_x | at_edge_y
 
-    # Clamp only so the 3-point fit has neighbours; boundary hits are flagged above.
+    # Clamp only so the 3-point fit has neighbours; boundary hits are left at
+    # ±max_shift rather than fit on a non-convex triplet.
     center_x = torch.clamp(peak_x, 1, n_shifts - 2)
     center_y = torch.clamp(peak_y, 1, n_shifts - 2)
 
-    def peak_shift_1d(cx, cy, is_x):
+    def peak_shift_1d(cx, cy, raw_idx, at_edge, is_x):
         """Sub-pixel peak location along one axis via a 3-point Gaussian fit."""
         if is_x:
             idx_m = (cx - 1) * n_shifts + cy
@@ -213,7 +217,7 @@ def compute_uncertainty_batch(image1, image2, flow, window_size=8, max_shift=Non
         r_p = torch.gather(ncc_flat, 1, idx_p).squeeze(1)
 
         # A Gaussian fit is only defined on a genuine local maximum.
-        convex = (r_0 > r_m) & (r_0 > r_p)
+        convex = (~at_edge) & (r_0 > r_m) & (r_0 > r_p)
 
         log_m = torch.log(torch.clamp(r_m, _R_FLOOR, 1.0))
         log_0 = torch.log(torch.clamp(r_0, _R_FLOOR, 1.0))
@@ -222,12 +226,13 @@ def compute_uncertainty_batch(image1, image2, flow, window_size=8, max_shift=Non
         den = 2.0 * (log_m + log_p - 2.0 * log_0)
         den = torch.where(den.abs() < 1e-8, torch.full_like(den, -1e-8), den)
         sub = torch.clamp((log_m - log_p) / den, -1.0, 1.0)
+        sub = torch.where(at_edge, torch.zeros_like(sub), sub)
 
-        discrete = (cx if is_x else cy).squeeze(1).float() - max_shift
+        discrete = raw_idx.squeeze(1).float() - max_shift
         return discrete + sub, convex
 
-    delta_u, convex_u = peak_shift_1d(center_x, center_y, is_x=True)
-    delta_v, convex_v = peak_shift_1d(center_x, center_y, is_x=False)
+    delta_u, convex_u = peak_shift_1d(center_x, center_y, peak_x, at_edge_x, is_x=True)
+    delta_v, convex_v = peak_shift_1d(center_x, center_y, peak_y, at_edge_y, is_x=False)
 
     # Reflection padding in warp_img/shift_img synthesises correlation near the
     # frame border, which biases the estimate low there.
