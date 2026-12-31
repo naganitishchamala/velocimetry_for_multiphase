@@ -223,3 +223,75 @@ def test_signed_residual_still_averages_its_random_part_down():
 
     assert out['has_signed_residual'] is True
     assert out['mean_u_uncert'][0] < 0.2 * out['precision_u'][0]
+
+
+def test_spatial_derivatives_physical_signs():
+    """In image-row order (axis 0 down, v upward), incompressible u=-ax, v=+ay has div=0."""
+    from postprocess.velocity import compute_spatial_derivatives
+    nx, ny = 24, 16
+    dx, dy = 0.05, 0.05
+    x = np.arange(nx) * dx
+    y = (ny - 1 - np.arange(ny)) * dy   # descending, matching image rows
+    X, Y = np.meshgrid(x, y)
+
+    a = 10.0
+    d = compute_spatial_derivatives(-a * X, +a * Y, dx, dy, y_increases_down=True)
+    np.testing.assert_allclose(d['divergence'][1:-1, 1:-1], 0.0, atol=1e-10)
+    np.testing.assert_allclose(d['vorticity'][1:-1, 1:-1], 0.0, atol=1e-10)
+
+    # Solid-body CCW rotation u = -omega*y, v = +omega*x -> vorticity = 2*omega, shear = 0
+    omega = 3.0
+    r = compute_spatial_derivatives(-omega * Y, +omega * X, dx, dy, y_increases_down=True)
+    np.testing.assert_allclose(r['vorticity'][1:-1, 1:-1], 2.0 * omega, atol=1e-10)
+    np.testing.assert_allclose(r['shear_strain_rate'][1:-1, 1:-1], 0.0, atol=1e-10)
+
+
+def test_nan_times_zero_weight_does_not_poison_accumulator():
+    n = 50
+    u = np.concatenate([np.full((n, 1), 10.0), np.full((1, 1), np.nan)])
+    z = np.zeros_like(u)
+    w = np.concatenate([np.ones((n, 1)), np.zeros((1, 1))])
+    acc = _Accumulator((1,))
+    acc.add(u, z, z, z, z, z, w)
+    res = acc.reduce()
+    assert res['mean_u'][0] == pytest.approx(10.0)
+    assert res['n_samples'][0] == n
+
+
+def test_tau_none_defaults_to_white_noise_n_eff_equals_n():
+    n = 200
+    u = np.full((n, 1), 10.0)
+    z = np.zeros_like(u)
+    acc = _Accumulator((1,))
+    acc.add(u, z, z, z, z, z, np.ones_like(u))
+    res = acc.reduce(tau_u=None, tau_v=None)
+    assert res['n_effective'][0] == pytest.approx(float(n))
+
+
+def test_linear_sigma_column_interpolation_preserves_bias_bound(tmp_path):
+    """At mid-grid (frac=0.5), linear sigma interpolation must keep precision >= |bias|."""
+    import h5py
+    from postprocess.velocity import extract_line_profiles
+    h5_path = str(tmp_path / 'fake.h5')
+    n_t, ny, nx = 20, 8, 8
+    with h5py.File(h5_path, 'w') as f:
+        ds = f.create_dataset('velocity', data=np.full((n_t, ny, nx, 2), 5.0, dtype=np.float32))
+        ds.attrs['mm_per_px'] = 1.0
+        ds.attrs['fps_capture'] = 1.0
+        ds.attrs['window_width'] = 1
+        ds.attrs['window_height'] = 1
+        ds.attrs['roi'] = [0, ny, 0, nx]
+        ds.attrs['throat_loc_px'] = [ny, 0]
+        ds.attrs['code_version'] = '0.2.0'
+        f.create_dataset('uncertainty', data=np.full((n_t, ny, nx, 2), 2.0, dtype=np.float32))
+        f.create_dataset('residual', data=np.full((n_t, ny, nx, 2), 2.0, dtype=np.float32))
+        f.create_dataset('valid_fraction', data=np.ones((n_t, ny, nx), dtype=np.float32))
+
+    # Midway between column 2 and column 3
+    res, out_path = extract_line_profiles(h5_path, [2.5], estimate_timescale=False, valid_only=False)
+    with h5py.File(out_path, 'r') as f:
+        grp = f['x_location_2_5']
+        unc = grp['mean_velocity_uncertainty'][:]
+        bias = grp['mean_velocity_bias'][:]
+        assert np.all(unc >= np.abs(bias) - 1e-6)
+        assert unc[0, 0] == pytest.approx(2.0 * 1e-3, rel=1e-5)

@@ -29,11 +29,12 @@ noise floor is subtracted, and both corrected and uncorrected values are stored
 so the size of the correction stays visible.
 
 Files written before the signed residual existed are still readable: the
-unsigned ``uncertainty`` dataset is then treated as wholly random, which is the
-conservative reading.
+unsigned ``uncertainty`` dataset is then treated conservatively as wholly
+systematic (bias), which is an upper bound on the uncertainty of the mean.
 """
 
 import os
+import warnings
 
 import h5py
 import numpy as np
@@ -64,9 +65,21 @@ PROVENANCE_KEYS = (
 )
 
 
-def compute_spatial_derivatives(u, v, dx, dy):
+def compute_spatial_derivatives(u, v, dx, dy, y_increases_down=True):
     """
     Spatial derivatives of a 2D velocity field.
+
+    When ``y_increases_down=True`` (the default, matching
+    :func:`compute_time_average_fields` where array axis 0 runs top-to-bottom
+    in image row order while ``v`` has been flipped to physical upward), the
+    vertical derivatives are negated so that all outputs use the physical
+    right-handed frame (``+x`` right, ``+y`` upward)::
+
+        divergence = du/dx + dv/dy
+        vorticity  = dv/dx - du/dy
+        shear_strain_rate = 0.5 * (du/dy + dv/dx)
+
+    Pass ``y_increases_down=False`` if axis 0 already increases upward.
 
     Divergence is a useful ground-truth-free error indicator: in a single-phase
     incompressible region mass conservation requires it to vanish, so the
@@ -77,6 +90,9 @@ def compute_spatial_derivatives(u, v, dx, dy):
     """
     du_dy, du_dx = np.gradient(u, dy, dx)
     dv_dy, dv_dx = np.gradient(v, dy, dx)
+    if y_increases_down:
+        du_dy = -du_dy
+        dv_dy = -dv_dy
 
     return {
         'divergence': du_dx + dv_dy,
@@ -120,7 +136,7 @@ def integral_timescale(series, axis=0, max_lag=200):
     x = np.moveaxis(np.asarray(series, dtype=np.float64), axis, 0)
     n = x.shape[0]
     if n < 4:
-        return np.ones(x.shape[1:], dtype=np.float64)
+        return np.full(x.shape[1:], 0.5, dtype=np.float64)
 
     x = x - x.mean(axis=0, keepdims=True)
     denom = np.sum(x * x, axis=0)
@@ -150,7 +166,7 @@ def _read_uncertainty(f, t0, t1, shape):
     if 'residual' in f:
         residual = f['residual'][t0:t1].astype(np.float64)
     elif 'uncertainty' in f:
-        # Unsigned only: treat it as wholly random (conservative) with no bias.
+        # Unsigned only: bias and random error cannot be separated.
         residual = np.zeros(shape + (2,), dtype=np.float64)
     else:
         residual = np.zeros(shape + (2,), dtype=np.float64)
@@ -186,9 +202,19 @@ class _Accumulator:
 
     def add(self, u, v, var_u, var_v, res_u, res_v, w):
         """Add a chunk. *w* is a 0/1 weight of the same shape as *u*."""
-        if np.any(res_u) or np.any(res_v):
+        # Guard against NaN * 0.0 == NaN (e.g. OpenPIV hull NaNs).
+        fin_vel = np.isfinite(u) & np.isfinite(v)
+        wf = np.where(fin_vel, w, 0.0)
+        u = np.where(fin_vel, u, 0.0)
+        v = np.where(fin_vel, v, 0.0)
+        var_u = np.where(np.isfinite(var_u), var_u, 0.0)
+        var_v = np.where(np.isfinite(var_v), var_v, 0.0)
+        res_u = np.where(np.isfinite(res_u), res_u, 0.0)
+        res_v = np.where(np.isfinite(res_v), res_v, 0.0)
+
+        if np.any(res_u[wf > 0]) or np.any(res_v[wf > 0]):
             self.signed = True
-        s = lambda a: np.sum(a * w, axis=0, dtype=np.float64)
+        s = lambda a: np.sum(a * wf, axis=0, dtype=np.float64)
         self.n += s(np.ones_like(u))
         self.u += s(u)
         self.v += s(v)
@@ -228,11 +254,6 @@ class _Accumulator:
             var_rand_u = np.maximum(self.res_u2 / n - bias_u ** 2, 0.0)
             var_rand_v = np.maximum(self.res_v2 / n - bias_v ** 2, 0.0)
 
-            # Without the sign, bias and scatter cannot be separated.  The
-            # unsigned magnitude is all there is, so it stands in for the random
-            # part -- adequate for the uncertainty of the mean, but *not* for the
-            # noise-floor subtraction below, which it would over-subtract by
-            # however much of the residual is actually systematic.
             # Without the sign, bias and scatter cannot be separated at all.
             # The two limits differ by sqrt(N_eff) -- a factor of ~16 here -- so
             # the choice is not a detail:
@@ -242,11 +263,9 @@ class _Accumulator:
             #
             # The unsigned residual is taken as wholly systematic, which is the
             # conservative reading (averaging can only reduce an uncertainty, so
-            # this is an upper bound) and the one the data supports: the
-            # residual variance exceeds the measured velocity variance at nearly
-            # every point, which is impossible for an error that is random in
-            # time. The bias field itself is still reported as NaN, because its
-            # sign -- and therefore any correction -- remains unknown.
+            # this is an upper bound). The bias field itself is still reported
+            # as NaN, because its sign -- and therefore any correction --
+            # remains unknown.
             bias_u_term, bias_v_term = bias_u, bias_v
             if not self.signed:
                 var_rand_u = np.zeros_like(self.var_u)
@@ -256,8 +275,8 @@ class _Accumulator:
                 bias_u = np.full_like(bias_u, np.nan)
                 bias_v = np.full_like(bias_v, np.nan)
 
-            tau_u = np.ones_like(n) if tau_u is None else np.maximum(tau_u, 0.5)
-            tau_v = np.ones_like(n) if tau_v is None else np.maximum(tau_v, 0.5)
+            tau_u = np.full_like(n, 0.5) if tau_u is None else np.maximum(tau_u, 0.5)
+            tau_v = np.full_like(n, 0.5) if tau_v is None else np.maximum(tau_v, 0.5)
             n_eff_u = np.maximum(n / (2.0 * tau_u), 1.0)
             n_eff_v = np.maximum(n / (2.0 * tau_v), 1.0)
 
@@ -282,14 +301,23 @@ class _Accumulator:
                 uu_corr = np.full_like(uu, np.nan)
                 vv_corr = np.full_like(vv, np.nan)
 
-            # Delta method on the stresses: Var(R) = (4/N^2) * SUM (u-ubar)^2 var_u
-            var_uu = (4.0 / n ** 2) * (self.u2_var_u - 2 * umean * self.u_var_u
-                                       + umean ** 2 * self.var_u)
-            var_vv = (4.0 / n ** 2) * (self.v2_var_v - 2 * vmean * self.v_var_v
-                                       + vmean ** 2 * self.var_v)
-            part1 = self.v2_var_u - 2 * vmean * self.v_var_u + vmean ** 2 * self.var_u
-            part2 = self.u2_var_v - 2 * umean * self.u_var_v + umean ** 2 * self.var_v
-            var_uv = (1.0 / n ** 2) * (part1 + part2)
+            # Delta method on the stresses: a constant bias cancels out of
+            # (u - ubar), so when the signed residual is available propagate
+            # its random variance var_rand rather than total |residual|^2.
+            if self.signed:
+                var_uu = (4.0 / n) * np.maximum(uu, 0.0) * var_rand_u + (2.0 / n) * (var_rand_u ** 2)
+                var_vv = (4.0 / n) * np.maximum(vv, 0.0) * var_rand_v + (2.0 / n) * (var_rand_v ** 2)
+                var_uv = (1.0 / n) * (np.maximum(vv, 0.0) * var_rand_u
+                                      + np.maximum(uu, 0.0) * var_rand_v
+                                      + var_rand_u * var_rand_v)
+            else:
+                var_uu = (4.0 / n ** 2) * (self.u2_var_u - 2 * umean * self.u_var_u
+                                           + umean ** 2 * self.var_u)
+                var_vv = (4.0 / n ** 2) * (self.v2_var_v - 2 * vmean * self.v_var_v
+                                           + vmean ** 2 * self.var_v)
+                part1 = self.v2_var_u - 2 * vmean * self.v_var_u + vmean ** 2 * self.var_u
+                part2 = self.u2_var_v - 2 * umean * self.u_var_v + umean ** 2 * self.var_v
+                var_uv = (1.0 / n ** 2) * (part1 + part2)
 
         out = {
             'mean_u': umean, 'mean_v': vmean,
@@ -302,6 +330,7 @@ class _Accumulator:
             'vv_uncert': np.sqrt(np.maximum(var_vv, 0)),
             'uv_uncert': np.sqrt(np.maximum(var_uv, 0)),
             'n_samples': self.n, 'n_effective': n_eff_u,
+            'integral_timescale_u': tau_u, 'integral_timescale_v': tau_v,
             'has_signed_residual': self.signed,
         }
         for key, value in out.items():
@@ -335,7 +364,8 @@ def compute_time_average_fields(h5_filepath, frame_start=None, frame_end=None,
         ny, nx = vel.shape[1:3]
 
         acc = _Accumulator((ny, nx))
-        centre_series = []
+        series_u = []
+        series_v = []
         buffered = 0
 
         for t0 in tqdm(range(start, end, CHUNK), desc='Averaging fields'):
@@ -351,22 +381,35 @@ def compute_time_average_fields(h5_filepath, frame_start=None, frame_end=None,
                     residual[..., 0] * scale, -residual[..., 1] * scale, w)
 
             if estimate_timescale and buffered < TIMESCALE_MAX_FRAMES:
-                centre_series.append(u[:, ::TIMESCALE_STRIDE, ::TIMESCALE_STRIDE])
+                us = u[:, ::TIMESCALE_STRIDE, ::TIMESCALE_STRIDE]
+                vs = v[:, ::TIMESCALE_STRIDE, ::TIMESCALE_STRIDE]
+                series_u.append(us)
+                series_v.append(vs)
                 buffered += u.shape[0]
 
-        tau = None
-        if estimate_timescale and centre_series:
-            coarse = integral_timescale(np.concatenate(centre_series, axis=0))
-            tau = np.repeat(np.repeat(coarse, TIMESCALE_STRIDE, axis=0),
-                            TIMESCALE_STRIDE, axis=1)[:ny, :nx]
+        def _nan_safe_timescale(chunks):
+            arr = np.concatenate(chunks, axis=0)
+            col_mean = np.nanmean(arr, axis=0, keepdims=True)
+            col_mean = np.where(np.isfinite(col_mean), col_mean, 0.0)
+            arr = np.where(np.isfinite(arr), arr, col_mean)
+            return integral_timescale(arr)
 
-        results = acc.reduce(tau_u=tau, tau_v=tau)
+        tau_u = tau_v = None
+        if estimate_timescale and series_u:
+            cu = _nan_safe_timescale(series_u)
+            cv = _nan_safe_timescale(series_v)
+            tau_u = np.repeat(np.repeat(cu, TIMESCALE_STRIDE, axis=0),
+                              TIMESCALE_STRIDE, axis=1)[:ny, :nx]
+            tau_v = np.repeat(np.repeat(cv, TIMESCALE_STRIDE, axis=0),
+                              TIMESCALE_STRIDE, axis=1)[:ny, :nx]
+
+        results = acc.reduce(tau_u=tau_u, tau_v=tau_v)
 
     return results
 
 
 def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=None,
-                          output_path=None, estimate_timescale=True):
+                          output_path=None, estimate_timescale=True, valid_only=False):
     """
     Extract wall-normal profiles at the requested downstream stations.
 
@@ -374,6 +417,16 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
     as vertical columns, linearly interpolated between the two nearest grid
     columns; the field is assumed already aligned by ``--rotate_angle`` at
     tracking time.
+
+    Args:
+        valid_only: If True, exclude samples with ``valid_fraction <= 0.5`` and
+            store ``sqrt(bias^2 + var_rand / N_eff)`` in
+            ``mean_velocity_uncertainty``.  If False (default, matching the
+            paper's unmasked extraction so the wall-adjacent 12-px edge band is
+            retained), keep all finite samples and store the conservative
+            all-systematic upper bound ``sqrt(mean(sigma^2))`` in
+            ``mean_velocity_uncertainty`` alongside
+            ``mean_velocity_uncertainty_averaged``.
 
     Writes a ``*_lines.h5`` carrying the profiles, their uncertainties, and the
     calibration and provenance of the source file.
@@ -411,12 +464,20 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
 
         lines = []
         for x_wall in x_positions_mm:
+            if x_wall < xmm[0] - 1e-6 or x_wall > xmm[-1] + 1e-6:
+                warnings.warn(
+                    f"Station x={x_wall} mm is outside the field of view "
+                    f"[{xmm[0]:.3f}, {xmm[-1]:.3f}] mm in {os.path.basename(h5_filepath)}; "
+                    "clamping to boundary column.",
+                    UserWarning, stacklevel=2)
             j_frac = np.interp(x_wall, xmm, np.arange(nx))
             j0 = int(np.floor(j_frac))
             j1 = min(j0 + 1, nx - 1)
             frac = j_frac - j0
-            lines.append({'x_wall': x_wall, 'j0': j0, 'j1': j1,
-                          'w0': 1.0 - frac, 'w1': frac})
+            w0, w1 = 1.0 - frac, frac
+            x_actual = float(xmm[j0] * w0 + xmm[j1] * w1)
+            lines.append({'x_wall': x_wall, 'x_actual': x_actual, 'j0': j0, 'j1': j1,
+                          'w0': w0, 'w1': w1})
 
         if frame_idx is not None:
             start, end = max(0, frame_idx), min(n_frames, frame_idx + 1)
@@ -424,13 +485,16 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
             start, end = 0, n_frames
 
         accs = [_Accumulator((ny,)) for _ in lines]
-        series = [[] for _ in lines]
+        series_u = [[] for _ in lines]
+        series_v = [[] for _ in lines]
         buffered = 0
 
         for t0 in tqdm(range(start, end, CHUNK), desc='Extracting profiles'):
             t1 = min(t0 + CHUNK, end)
             chunk = vel[t0:t1].astype(np.float64)
             residual, var, valid = _read_uncertainty(f, t0, t1, chunk.shape[:3])
+            if not valid_only:
+                valid = np.ones_like(valid, dtype=bool)
 
             for li, info in enumerate(lines):
                 j0, j1, w0, w1 = info['j0'], info['j1'], info['w0'], info['w1']
@@ -440,26 +504,42 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
 
                 u = col(chunk, 0) * scale
                 v = -col(chunk, 1) * scale
-                # Interpolate variance with squared weights: the two columns are
-                # combined linearly, so their independent errors add in quadrature.
-                var_u = (var[:, :, j0, 0] * w0 ** 2 + var[:, :, j1, 0] * w1 ** 2) * scale ** 2
-                var_v = (var[:, :, j0, 1] * w0 ** 2 + var[:, :, j1, 1] * w1 ** 2) * scale ** 2
+                # Adjacent 4-px blocks have strongly correlated residuals
+                # (overlapping 8x8 NCC windows and 1/8-res RAFT features), and
+                # the conservative band treats the residual as systematic.
+                # Interpolate sigma linearly so sigma_ubar >= |bias| everywhere
+                # and avoid a 29% mid-grid quadrature dip.
+                sig_u = (np.sqrt(np.maximum(var[:, :, j0, 0], 0.0)) * w0
+                         + np.sqrt(np.maximum(var[:, :, j1, 0], 0.0)) * w1) * scale
+                sig_v = (np.sqrt(np.maximum(var[:, :, j0, 1], 0.0)) * w0
+                         + np.sqrt(np.maximum(var[:, :, j1, 1], 0.0)) * w1) * scale
+                var_u = sig_u ** 2
+                var_v = sig_v ** 2
                 res_u = col(residual, 0) * scale
                 res_v = -col(residual, 1) * scale
                 w = (valid[:, :, j0] & valid[:, :, j1]).astype(np.float64)
 
                 accs[li].add(u, v, var_u, var_v, res_u, res_v, w)
                 if estimate_timescale and frame_idx is None and buffered < TIMESCALE_MAX_FRAMES:
-                    series[li].append(u)
+                    fin = np.isfinite(u) & np.isfinite(v) & (w > 0)
+                    series_u[li].append(np.where(fin, u, np.nan))
+                    series_v[li].append(np.where(fin, v, np.nan))
             if estimate_timescale and frame_idx is None:
                 buffered += chunk.shape[0]
 
+        def _col_tau(chunks):
+            arr = np.concatenate(chunks, axis=0)
+            col_mean = np.nanmean(arr, axis=0, keepdims=True)
+            col_mean = np.where(np.isfinite(col_mean), col_mean, 0.0)
+            return integral_timescale(np.where(np.isfinite(arr), arr, col_mean))
+
         per_line = []
         for li in range(len(lines)):
-            tau = None
-            if estimate_timescale and series[li]:
-                tau = integral_timescale(np.concatenate(series[li], axis=0))
-            per_line.append(accs[li].reduce(tau_u=tau, tau_v=tau))
+            tau_u = tau_v = None
+            if estimate_timescale and series_u[li]:
+                tau_u = _col_tau(series_u[li])
+                tau_v = _col_tau(series_v[li])
+            per_line.append(accs[li].reduce(tau_u=tau_u, tau_v=tau_v))
 
         if output_path is None:
             stem = os.path.splitext(h5_filepath)[0]
@@ -473,16 +553,18 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
             fout.attrs['coordinate_type'] = 'wall_normal'
             fout.attrs['source_file'] = os.path.basename(h5_filepath)
             fout.attrs['instantaneous'] = int(instantaneous)
-            signed = bool(per_line[0]['has_signed_residual']) if per_line else False
+            fout.attrs['profile_samples'] = 'valid_only' if valid_only else 'all_finite'
+            fout.attrs['uncertainty_interp'] = 'linear_sigma'
+            signed = any(bool(r['has_signed_residual']) for r in per_line)
             fout.attrs['has_signed_residual'] = int(signed)
             if not signed:
                 fout.attrs['uncertainty_note'] = (
                     'Source file carries only the unsigned residual magnitude, so '
                     'bias and random error could not be separated. The noise-floor '
                     'correction and the bias field are therefore absent, and '
-                    'mean_velocity_uncertainty treats the whole residual as random '
-                    '- which understates it to the extent the residual is '
-                    'systematic. Re-track to obtain the signed residual.')
+                    'mean_velocity_uncertainty conservatively treats the whole '
+                    'residual as systematic (upper bound). Re-track to obtain '
+                    'the signed residual.')
             if instantaneous:
                 fout.attrs['frame_index'] = frame_idx
 
@@ -491,6 +573,7 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
                 grp = fout.create_group(
                     f"x_location_{str(info['x_wall']).replace('.', '_')}")
                 grp.attrs['x_mm'] = float(info['x_wall'])
+                grp.attrs['x_mm_actual'] = float(info['x_actual'])
                 grp.attrs['coordinate_type'] = 'wall_normal_distance'
 
                 grp.create_dataset('y_coordinates', data=ymm)
@@ -502,11 +585,23 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
                 vel_ds.attrs['components'] = ['u_parallel', 'v_normal']
                 vel_ds.attrs['units'] = 'm/s'
 
+                if valid_only:
+                    unc_u, unc_v = res['mean_u_uncert'], res['mean_v_uncert']
+                    unc_def = 'sqrt(bias^2 + var_random / N_eff)'
+                else:
+                    unc_u, unc_v = res['precision_u'], res['precision_v']
+                    unc_def = 'sqrt(mean(sigma^2)) (conservative all-systematic upper bound)'
                 unc_ds = grp.create_dataset(
                     'mean_velocity_uncertainty',
-                    data=np.stack([res['mean_u_uncert'], res['mean_v_uncert']], axis=1))
+                    data=np.stack([unc_u, unc_v], axis=1))
                 unc_ds.attrs['components'] = ['sigma_u_parallel', 'sigma_v_normal']
-                unc_ds.attrs['definition'] = 'sqrt(bias^2 + var_random / N_eff)'
+                unc_ds.attrs['definition'] = unc_def
+
+                avg_ds = grp.create_dataset(
+                    'mean_velocity_uncertainty_averaged',
+                    data=np.stack([res['mean_u_uncert'], res['mean_v_uncert']], axis=1))
+                avg_ds.attrs['components'] = ['sigma_u_parallel', 'sigma_v_normal']
+                avg_ds.attrs['definition'] = 'sqrt(bias^2 + var_random / N_eff)'
 
                 if res['has_signed_residual']:
                     grp.create_dataset(
@@ -538,6 +633,10 @@ def extract_line_profiles(h5_filepath, x_positions_mm, angle_deg=0.0, frame_idx=
                                        res['vv_uncert']], axis=1))
                     rey_unc.attrs['components'] = ['sigma_uu', 'sigma_uv', 'sigma_vv']
                     grp.create_dataset('n_effective', data=res['n_effective'])
+                    grp.create_dataset(
+                        'integral_timescale',
+                        data=np.stack([res['integral_timescale_u'],
+                                       res['integral_timescale_v']], axis=1))
 
         results = {}
         for li, info in enumerate(lines):

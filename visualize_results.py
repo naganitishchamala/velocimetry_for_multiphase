@@ -68,6 +68,8 @@ def main():
                         help="Deprecated. Align the field at tracking time with "
                              "tracker.py --rotate_angle; a non-zero value here is an error.")
     parser.add_argument('--frame', type=int, default=None, help="Extract profiles at a specific instantaneous frame instead of time-averaged.")
+    parser.add_argument('--valid_only', action='store_true',
+                        help="Exclude samples with valid_fraction <= 0.5 when extracting profiles.")
     
     parser.add_argument('--plot', action='store_true', help="Generate and save PNG plots for analytical flags like --frequency, --cavity, or --profiles")
 
@@ -177,19 +179,23 @@ def main():
             plt.close()
             
     if args.cavity:
-        # Get calibration factor from HDF5
+        # Get calibration factor and throat location from HDF5
         mm_per_px = 1.0
+        throat_x = 0
         with h5py.File(args.h5, 'r') as f:
-            if 'mm_per_px' in f['velocity'].attrs:
-                mm_per_px = f['velocity'].attrs['mm_per_px']
+            attrs = f['velocity'].attrs
+            if 'mm_per_px' in attrs:
+                mm_per_px = float(attrs['mm_per_px'])
                 print(f"\n[5] Calculating cavity length (Calibration: px = {mm_per_px:.6f} mm)")
             else:
                 print(f"\n[5] Calculating cavity length (No calibration found, using pixels)")
+            if 'throat_loc_px' in attrs:
+                throat_x = int(attrs['throat_loc_px'][1])
                 
         avg, var, cavity_mask, max_indx = compute_cavity_metrics(args.video)
         
         if max_indx is not None:
-            length_px = max_indx[1]
+            length_px = max_indx[1] - throat_x
             length_mm = length_px * mm_per_px
             print(f"    Cavity Length: {length_mm:.2f} mm ({length_px} px)")
         else:
@@ -237,9 +243,12 @@ def main():
             print(f"\n[6] Extracting instantaneous velocity profiles at X = {args.profiles} mm (frame {args.frame})")
         else:
             print(f"\n[6] Extracting time-averaged velocity profiles at X = {args.profiles} mm")
-            
+
+        suffix = f"_frame_{args.frame}_lines.h5" if args.frame is not None else "_lines.h5"
+        lines_out = os.path.join(args.out_dir, base_name + suffix)
         results, lines_h5_path = extract_line_profiles(
-            args.h5, args.profiles, angle_deg=args.angle, frame_idx=args.frame)
+            args.h5, args.profiles, angle_deg=args.angle, frame_idx=args.frame,
+            output_path=lines_out, valid_only=args.valid_only)
 
         print(f"    --> Saved line extractions to: {lines_h5_path}")
         for x_wall, data in results.items():
