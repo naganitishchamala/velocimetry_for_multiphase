@@ -77,7 +77,8 @@ class VideoPairDataset(Dataset):
 
     def __init__(self, video_path, roi=(0, -1, 0, -1), use_clahe=False,
                  clahe_clip_limit=2.0, clahe_tile_size=8, max_frames=-1,
-                 rotate_angle=0.0, rotate_center=None, bit_depth=None):
+                 rotate_angle=0.0, rotate_center=None, bit_depth=None,
+                 return_raw=False):
         self.video_path = video_path
         self.roi = roi
         self.use_clahe = use_clahe
@@ -87,6 +88,7 @@ class VideoPairDataset(Dataset):
         self.rotate_angle = rotate_angle
         self.rotate_center = rotate_center  # (y, x) or None
         self.bit_depth = bit_depth
+        self.return_raw = return_raw
 
         self.is_cine = video_path.lower().endswith('.cine')
         self._reader = None
@@ -131,7 +133,7 @@ class VideoPairDataset(Dataset):
     def __len__(self):
         return self.length
 
-    def preprocess(self, frame_raw):
+    def _align_and_crop(self, frame_raw):
         is_grayscale = (frame_raw.ndim == 2)
 
         if is_grayscale:
@@ -142,7 +144,18 @@ class VideoPairDataset(Dataset):
         if self.rotate_angle != 0.0 and self.rotate_center is not None:
             frame_raw = rotate_frame(frame_raw, self.rotate_center, self.rotate_angle)
 
-        frame = crop_frame(frame_raw, self.roi)
+        return crop_frame(frame_raw, self.roi), is_grayscale
+
+    def _raw_intensity(self, aligned_frame, is_grayscale):
+        """Return pre-CLAHE (H, W) float32 intensity normalized to [0, 1]."""
+        if is_grayscale:
+            gray = aligned_frame.astype(np.float32)
+        else:
+            gray = cv2.cvtColor(aligned_frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        return np.clip(gray / 255.0, 0.0, 1.0)
+
+    def preprocess(self, frame_raw):
+        frame, is_grayscale = self._align_and_crop(frame_raw)
 
         if self.use_clahe:
             frame = apply_clahe(frame, self.clahe_clip_limit, self.clahe_tile_size,
@@ -162,6 +175,19 @@ class VideoPairDataset(Dataset):
             if self._reader is None:
                 self._reader = _SequentialVideoReader(self.video_path)
             frame1_raw, frame2_raw = self._reader.pair(idx)
+
+        if self.return_raw:
+            aligned1, is_gray1 = self._align_and_crop(frame1_raw)
+            aligned2, is_gray2 = self._align_and_crop(frame2_raw)
+            raw1 = self._raw_intensity(aligned1, is_gray1)
+            raw2 = self._raw_intensity(aligned2, is_gray2)
+            f1 = apply_clahe(aligned1, self.clahe_clip_limit, self.clahe_tile_size,
+                             is_grayscale=is_gray1) if self.use_clahe else aligned1
+            f2 = apply_clahe(aligned2, self.clahe_clip_limit, self.clahe_tile_size,
+                             is_grayscale=is_gray2) if self.use_clahe else aligned2
+            return (prepare_bgr_to_tensor(f1, is_grayscale=is_gray1),
+                    prepare_bgr_to_tensor(f2, is_grayscale=is_gray2),
+                    idx, raw1, raw2)
 
         return self.preprocess(frame1_raw), self.preprocess(frame2_raw), idx
 

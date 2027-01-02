@@ -86,10 +86,11 @@ class HDF5Writer:
     """
 
     def __init__(self, output_path, frame_count, h, w, window_height, window_width,
-                 metadata, compression='lzf'):
+                 metadata, compression='lzf', save_intensity=False):
         self.output_path = output_path
         self.window_height = window_height
         self.window_width = window_width
+        self.save_intensity = save_intensity
 
         n_pairs = frame_count - 1
         ny = h // window_height
@@ -97,6 +98,7 @@ class HDF5Writer:
 
         data_shape = (n_pairs, ny, nx, 2)
         mask_shape = (n_pairs, ny, nx)
+        intensity_shape = (frame_count, ny, nx)
         chunk_t = max(1, min(10, n_pairs))
 
         self.file = h5py.File(output_path, 'w')
@@ -114,6 +116,12 @@ class HDF5Writer:
         # Attributes are mirrored onto every dataset so any one of them is
         # self-describing when read in isolation.
         self._datasets = [self.velData, self.uncertData, self.residData, self.validData]
+        if save_intensity:
+            self.intensityData = make('intensity', intensity_shape)
+            self._datasets.append(self.intensityData)
+        else:
+            self.intensityData = None
+
         for key, value in metadata.items():
             if value is None:
                 continue
@@ -121,12 +129,17 @@ class HDF5Writer:
                 ds.attrs[key] = value
             self.file.attrs[key] = value
 
-    def write_batch(self, start_idx, flow_batch, uncertainty):
+    def write_batch(self, start_idx, flow_batch, uncertainty,
+                    raw1_batch=None, raw2_batch=None):
         """
         Args:
             start_idx: index of the first frame pair in this batch.
             flow_batch: (B, H, W, 2) array of pixel displacements.
             uncertainty: :class:`~pipeline_utils.uncertainty.UncertaintyResult`.
+            raw1_batch: optional (B, H, W) float32 array in [0, 1] of pre-CLAHE
+                aligned/cropped first frames.
+            raw2_batch: optional (B, H, W) float32 array in [0, 1] of pre-CLAHE
+                aligned/cropped second frames (last entry closes frame N-1).
         """
         batch = flow_batch.shape[0]
         wh, ww = self.window_height, self.window_width
@@ -138,12 +151,22 @@ class HDF5Writer:
                 self.residData[start_idx + i] = block_average(uncertainty.residual[i], wh, ww)
                 valid = uncertainty.valid[i].astype(np.float32)[..., None]
                 self.validData[start_idx + i] = block_average(valid, wh, ww)[..., 0]
+                if self.intensityData is not None and raw1_batch is not None:
+                    self.intensityData[start_idx + i] = block_average(
+                        raw1_batch[i][..., None], wh, ww)[..., 0]
+            if self.intensityData is not None and raw2_batch is not None and batch > 0:
+                self.intensityData[start_idx + batch] = block_average(
+                    raw2_batch[-1][..., None], wh, ww)[..., 0]
         else:
             end = start_idx + batch
             self.velData[start_idx:end] = flow_batch
             self.uncertData[start_idx:end] = uncertainty.sigma
             self.residData[start_idx:end] = uncertainty.residual
             self.validData[start_idx:end] = uncertainty.valid.astype(np.float32)
+            if self.intensityData is not None and raw1_batch is not None:
+                self.intensityData[start_idx:end] = raw1_batch
+            if self.intensityData is not None and raw2_batch is not None and batch > 0:
+                self.intensityData[end] = raw2_batch[-1]
 
     def close(self):
         self.file.close()

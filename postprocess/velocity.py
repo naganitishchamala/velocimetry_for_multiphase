@@ -98,6 +98,10 @@ def compute_spatial_derivatives(u, v, dx, dy, y_increases_down=True):
         'divergence': du_dx + dv_dy,
         'vorticity': dv_dx - du_dy,
         'shear_strain_rate': 0.5 * (du_dy + dv_dx),
+        'q_criterion': -0.5 * (du_dx ** 2 + dv_dy ** 2) - du_dy * dv_dx,
+        'swirling_strength': 0.5 * np.sqrt(
+            np.maximum(0.0, -((du_dx - dv_dy) ** 2 + 4.0 * du_dy * dv_dx))
+        ),
         'du_dx': du_dx, 'du_dy': du_dy, 'dv_dx': dv_dx, 'dv_dy': dv_dy,
     }
 

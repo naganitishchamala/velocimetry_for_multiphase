@@ -85,3 +85,31 @@ def test_shedding_frequency_requires_an_explicit_rate(synthetic_video):
     from postprocess.video import compute_shedding_frequency
     with pytest.raises(ValueError, match='fps is required'):
         compute_shedding_frequency(synthetic_video)
+
+
+def test_save_intensity_stores_pre_clahe_frames(synthetic_video):
+    """--save_intensity writes un-CLAHEd [0, 1] block-averaged frames (N, Ny, Nx)."""
+    from data import VideoPairDataset
+    out_default = _run_tracker(synthetic_video)
+    with h5py.File(out_default, 'r') as f:
+        assert 'intensity' not in f
+
+    out_with_int = _run_tracker(synthetic_video, extra=['--use_clahe', '--save_intensity'])
+    ds_no_clahe = VideoPairDataset(synthetic_video, use_clahe=False, return_raw=True)
+    _, _, _, raw0, _ = ds_no_clahe[0]
+    _, _, _, _, raw_last = ds_no_clahe[len(ds_no_clahe) - 1]
+    ds_no_clahe.close()
+
+    with h5py.File(out_with_int, 'r') as f:
+        assert 'intensity' in f
+        inten = f['intensity'][:]
+        assert inten.shape == (12, 16, 24)
+        assert inten.dtype == np.float32
+        assert inten.min() >= 0.0 and inten.max() <= 1.0
+        assert f['intensity'].attrs['save_intensity'] == 1
+        # Verify frame 0 and final frame match un-CLAHEd block averages, not CLAHE output
+        from pipeline_utils.io import block_average
+        expected0 = block_average(raw0[..., None], 4, 4)[..., 0]
+        expected_last = block_average(raw_last[..., None], 4, 4)[..., 0]
+        np.testing.assert_allclose(inten[0], expected0, atol=1e-6)
+        np.testing.assert_allclose(inten[-1], expected_last, atol=1e-6)

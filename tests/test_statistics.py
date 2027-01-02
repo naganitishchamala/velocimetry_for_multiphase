@@ -239,11 +239,37 @@ def test_spatial_derivatives_physical_signs():
     np.testing.assert_allclose(d['divergence'][1:-1, 1:-1], 0.0, atol=1e-10)
     np.testing.assert_allclose(d['vorticity'][1:-1, 1:-1], 0.0, atol=1e-10)
 
-    # Solid-body CCW rotation u = -omega*y, v = +omega*x -> vorticity = 2*omega, shear = 0
+    # Solid-body CCW rotation u = -omega*y, v = +omega*x -> vorticity = 2*omega, shear = 0,
+    # Q = omega^2, swirling_strength = |omega|
     omega = 3.0
     r = compute_spatial_derivatives(-omega * Y, +omega * X, dx, dy, y_increases_down=True)
     np.testing.assert_allclose(r['vorticity'][1:-1, 1:-1], 2.0 * omega, atol=1e-10)
     np.testing.assert_allclose(r['shear_strain_rate'][1:-1, 1:-1], 0.0, atol=1e-10)
+    np.testing.assert_allclose(r['q_criterion'][1:-1, 1:-1], omega ** 2, atol=1e-10)
+    np.testing.assert_allclose(r['swirling_strength'][1:-1, 1:-1], abs(omega), atol=1e-10)
+
+    # Pure planar shear u = s*y, v = 0 -> Q = 0, lambda_ci = 0
+    s_rate = 5.0
+    sh = compute_spatial_derivatives(s_rate * Y, np.zeros_like(X), dx, dy, y_increases_down=True)
+    np.testing.assert_allclose(sh['q_criterion'][1:-1, 1:-1], 0.0, atol=1e-10)
+    np.testing.assert_allclose(sh['swirling_strength'][1:-1, 1:-1], 0.0, atol=1e-10)
+
+    # Pure isotropic compression u = -a*x, v = -a*y -> div = -2a, Q = -a^2 < 0, lambda_ci = 0
+    comp = compute_spatial_derivatives(-a * X, -a * Y, dx, dy, y_increases_down=True)
+    np.testing.assert_allclose(comp['divergence'][1:-1, 1:-1], -2.0 * a, atol=1e-10)
+    np.testing.assert_allclose(comp['q_criterion'][1:-1, 1:-1], -(a ** 2), atol=1e-10)
+    np.testing.assert_allclose(comp['swirling_strength'][1:-1, 1:-1], 0.0, atol=1e-10)
+
+    # Also verify y_increases_down=False (ascending y grid) gives identical invariants
+    yu = np.arange(ny) * dy
+    Xu, Yu = np.meshgrid(x, yu)
+    ru = compute_spatial_derivatives(-omega * Yu, +omega * Xu, dx, dy, y_increases_down=False)
+    np.testing.assert_allclose(ru['q_criterion'][1:-1, 1:-1], omega ** 2, atol=1e-10)
+    np.testing.assert_allclose(ru['swirling_strength'][1:-1, 1:-1], abs(omega), atol=1e-10)
+    cu = compute_spatial_derivatives(-a * Xu, -a * Yu, dx, dy, y_increases_down=False)
+    np.testing.assert_allclose(cu['divergence'][1:-1, 1:-1], -2.0 * a, atol=1e-10)
+    np.testing.assert_allclose(cu['q_criterion'][1:-1, 1:-1], -(a ** 2), atol=1e-10)
+    np.testing.assert_allclose(cu['swirling_strength'][1:-1, 1:-1], 0.0, atol=1e-10)
 
 
 def test_nan_times_zero_weight_does_not_poison_accumulator():

@@ -85,6 +85,7 @@ def main(args):
         rotate_angle=args.rotate_angle,
         rotate_center=tuple(args.throat_loc) if args.throat_loc else None,
         bit_depth=args.bit_depth,
+        return_raw=args.save_intensity,
     )
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -97,7 +98,7 @@ def main(args):
     dataloader = DataLoader(dataset, batch_size=dl_batch_size, shuffle=False,
                             num_workers=0, pin_memory=False)
 
-    sample_img1, _, _ = dataset[0]
+    sample_img1 = dataset[0][0]
     _, h, w = sample_img1.shape
 
     metadata = {
@@ -115,6 +116,7 @@ def main(args):
         'clahe_clip_limit': args.clahe_clip_limit,
         'clahe_tile_size': args.clahe_tile_size,
         'bit_depth': args.bit_depth if args.bit_depth else 0,
+        'save_intensity': int(args.save_intensity),
         'n_frames': dataset.frame_count,
         'source_video': os.path.basename(args.path),
         'code_version': _code_version(),
@@ -127,12 +129,22 @@ def main(args):
     print(f"Writing HDF5 output to: {output_path}")
     writer = HDF5Writer(
         output_path=output_path, frame_count=dataset.frame_count, h=h, w=w,
-        window_height=args.win_h, window_width=args.win_w, metadata=metadata)
+        window_height=args.win_h, window_width=args.win_w, metadata=metadata,
+        save_intensity=args.save_intensity)
 
     try:
-        for image1_batch, image2_batch, indices in tqdm(dataloader, desc="Processing batches"):
+        for batch in tqdm(dataloader, desc="Processing batches"):
+            if args.save_intensity:
+                image1_batch, image2_batch, indices, raw1_batch, raw2_batch = batch
+                raw1_np = raw1_batch.numpy()
+                raw2_np = raw2_batch.numpy()
+            else:
+                image1_batch, image2_batch, indices = batch
+                raw1_np = None
+                raw2_np = None
             flow_batch, uncertainty = model.predict_batch(image1_batch, image2_batch)
-            writer.write_batch(indices[0].item(), flow_batch, uncertainty)
+            writer.write_batch(indices[0].item(), flow_batch, uncertainty,
+                               raw1_batch=raw1_np, raw2_batch=raw2_np)
     finally:
         writer.close()
         dataset.close()
@@ -186,6 +198,9 @@ def build_parser():
     proc.add_argument('--use_clahe', action='store_true', help="Apply CLAHE to each frame")
     proc.add_argument('--clahe_clip_limit', type=float, default=2.0)
     proc.add_argument('--clahe_tile_size', type=int, default=8)
+    proc.add_argument('--save_intensity', action='store_true',
+                      help="Also store un-CLAHEd, rotated, block-averaged frame intensity "
+                           "in [0, 1] as dataset 'intensity' (N, Ny, Nx).")
 
     raft = parser.add_argument_group('RAFT options')
     raft.add_argument('--iters', type=int, default=20, help="GRU refinement iterations")
